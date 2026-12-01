@@ -28,6 +28,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Offline project command tests
+        run: python -m unittest discover -s tests
+
       - name: Shell syntax (bash -n)
         run: bash -n install.sh
 

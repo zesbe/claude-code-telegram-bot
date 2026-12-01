@@ -1575,7 +1575,8 @@ def new_session(cid: int):
         "model": old.get("model", MODEL_SLOT),
     }
     _save_store(cid)
-    _prewarm_async(cid)   # siapkan proses claude di muka → pesan pertama ~1 dtk
+    if prewarm:
+        _prewarm_async(cid)
 
 # ── Context window per SLOT model ─────────────────────────────────────────────
 # Dipakai cuma buat NAMPILIN footer "ctx Nk/limitk" (info). Compaction sendiri
@@ -1977,7 +1978,7 @@ def _mcp_panel_refresh(cid: int, mid: int):
     except Exception:
         pass
 
-def win_switch(cid: int, name: str, workdir: str = None) -> dict:
+def win_switch(cid: int, name: str, workdir: str = None, *, prewarm: bool = True) -> dict:
     """Switch to a window (create if not exists).
     A brand-new window gets its OWN fresh session (not borrowed from another),
     so each forum topic is fully isolated."""
@@ -1992,7 +1993,8 @@ def win_switch(cid: int, name: str, workdir: str = None) -> dict:
         store["windows"][name]["workdir"] = workdir
     store["active"] = name
     _save_store(cid)
-    _prewarm_async(cid)   # siapkan proses claude di muka → pesan pertama ~1 dtk
+    if prewarm:
+        _prewarm_async(cid)
     return store["windows"][name]
 
 def win_close(cid: int, name: str) -> bool:
@@ -3056,6 +3058,8 @@ Di list sesi: ✏️ rename · 🗑️ hapus · 🧹 hapus kosong
 • `/w` — daftar semua project
 • `/w <nama>` — buat/pindah project
 • `/pwd` — lihat folder aktif
+• `/handoff` — ringkasan lokal untuk lanjut kerja di agen lain
+• `/diff [path]` — status Git atau patch staged dan unstaged
 Di grup pakai Topics: tiap topic = project terpisah
 
 **🔌 Provider & Model** (per-project, gak bentrok)
@@ -4423,8 +4427,6 @@ def _session_recent_history(workdir: str, session_id: str, n_pairs: int = 5) -> 
     msgs = []  # (role, text)
     for line in _tail_lines(f, 400):
         line = line.strip()
-        if '"type":"user"' not in line and '"type":"assistant"' not in line:
-            continue
         try:
             d = json.loads(line)
         except Exception:
@@ -4623,11 +4625,111 @@ def _clean_kb(kb: dict) -> dict:
     """Strip internal keys (e.g. _page) before sending to Telegram."""
     return {"inline_keyboard": kb["inline_keyboard"]}
 
+def _git_preview(workdir: str, *args: str, limit: int = 3600) -> tuple[int, str]:
+    """Read bounded output even when a file has a very large patch."""
+    import tempfile
+    try:
+        with tempfile.TemporaryFile() as output:
+            result = subprocess.run(
+                ["git", "--no-pager", "--no-optional-locks", "--literal-pathspecs",
+                 "-c", "color.ui=false", *args],
+                cwd=workdir, stdin=subprocess.DEVNULL, stdout=output,
+                stderr=subprocess.STDOUT, timeout=10, check=False,
+            )
+            output.seek(0)
+            data = output.read(limit + 1)
+        text = data[:limit].decode("utf-8", "replace").rstrip()
+        if len(data) > limit:
+            text += "\n… (keluaran dipotong)"
+        return result.returncode, text
+    except subprocess.TimeoutExpired:
+        return 1, "Git belum selesai setelah 10 detik."
+    except OSError as exc:
+        return 1, f"Git tidak bisa dijalankan: {exc}"
+
+
+def _project_git(workdir: str, filename: str = "") -> str:
+    code, root = _git_preview(workdir, "rev-parse", "--show-toplevel")
+    if code:
+        return f"Status Git tidak tersedia.\n{root}"
+    if not filename:
+        code, status = _git_preview(root, "status", "--short", "--branch",
+                                    "--untracked-files=normal", limit=2000)
+        if code:
+            return f"Gagal membaca status Git.\n{status}"
+        committed, head = _git_preview(root, "rev-parse", "--short", "HEAD")
+        revision = f" · {head}" if committed == 0 else ""
+        return f"Repo: {root}{revision}\n{status}"
+
+    # Paths in porcelain status are repository-relative, even from a subfolder.
+    path = Path(filename)
+    if path.is_absolute() or ".." in path.parts:
+        return "Gunakan nama file relatif terhadap root repo, seperti di /diff."
+    sections = []
+    for title, options in (("Staged", ["--cached"]), ("Belum di-stage", [])):
+        code, patch = _git_preview(root, "diff", "--no-ext-diff", "--no-textconv",
+                                   "--no-color", *options, "--", filename, limit=1500)
+        if code:
+            return f"Gagal membaca diff.\n{patch}"
+        if patch:
+            sections.append(f"{title}\n{patch}")
+    if sections:
+        return "\n\n".join(sections)
+    code, status = _git_preview(root, "status", "--short", "--", filename)
+    if not code and status.startswith("??"):
+        return f"File baru (untracked): {filename}\nGit belum punya patch untuk file ini."
+    return status if code else f"Tidak ada perubahan tracked untuk {filename}."
+
+
+def _project_report(command: str, arg: str, window: dict) -> str:
+    workdir = window["workdir"]
+    if command == "/diff":
+        report = _project_git(workdir, arg)
+        if not arg:
+            report += "\n\n/diff <path> untuk melihat patch file."
+    else:
+        sid = window["session_id"]
+        history = _session_recent_history(workdir, sid, n_pairs=2)
+        queued = window.get("queue") or []
+        report = "\n".join([
+            "Handoff proyek", f"Folder: {workdir}", f"Sesi: {sid}",
+            f"Provider: {window.get('provider', DEFAULT_PROVIDER)}",
+            f"Prompt terakhir di window: {(window.get('last_prompt') or 'Belum tercatat.')[:500]}",
+            f"Antrean ({len(queued)}): " + (" | ".join(str(p)[:150] for p in queued[:3]) or "kosong"),
+            "", _project_git(workdir)[:1100], "",
+            "Percakapan terakhir:", history or "Belum ada riwayat teks untuk sesi ini.",
+        ])
+    # Telegram measures its message limit in UTF-16 code units.
+    report = _redact(report)
+    report = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})",
+                    "[token disamarkan]", report)
+    encoded = report.encode("utf-16-le")
+    if len(encoded) > 8000:
+        report = encoded[:7900].decode("utf-16-le", "ignore") + "\n… (ringkasan dipotong)"
+    return report
+
+
+def _command_window(cid: int, msg: dict) -> dict:
+    tid = msg.get("message_thread_id")
+    if tid:
+        name = _get_window_for_thread(cid, tid) or f"topic-{tid}"
+        return _load_store(cid)["windows"][name]
+    return load_sess(cid)
+
+
 def cmd(cid: int, text: str, msg: dict = None) -> str | None:
     global MODEL_SLOT, PROVIDER
     parts = text.strip().split(maxsplit=1)
     c = parts[0].lower().split("@")[0]
     a = parts[1].strip() if len(parts) > 1 else ""
+    if c in ("/diff", "/handoff"):
+        message = msg or {}
+        window = _command_window(cid, message)
+        payload = {"chat_id": cid, "text": _project_report(c, a, window), "parse_mode": ""}
+        if message.get("message_thread_id"):
+            payload["message_thread_id"] = message["message_thread_id"]
+        tg_api("sendMessage", **payload)
+        return None
     if c == "/start":
         return START_MSG
     if c in ("/kb", "/keyboard", "/tombol"):
@@ -5110,7 +5212,7 @@ def cmd(cid: int, text: str, msg: dict = None) -> str | None:
         return None
     if c == "/retry":
         # Kirim ulang pesan terakhir user di window ini
-        sess = load_sess(cid)
+        sess = _command_window(cid, msg or {})
         last = sess.get("last_prompt")
         if not last:
             return "↻ Belum ada pesan untuk diulang."
@@ -5118,6 +5220,8 @@ def cmd(cid: int, text: str, msg: dict = None) -> str | None:
         synth = {"message": {"chat": {"id": cid, "type": (msg or {}).get("chat", {}).get("type", "private")},
                              "from": {"id": (msg or {}).get("from", {}).get("id")},
                              "message_id": (msg or {}).get("message_id", 0), "text": last}}
+        if (msg or {}).get("message_thread_id"):
+            synth["message"]["message_thread_id"] = msg["message_thread_id"]
         threading.Thread(target=_process_safe, args=(synth,), daemon=True).start()
         return f"↻ Mengulang: _{last[:60]}_"
     if c in ("/queue", "/q"):
@@ -5914,9 +6018,21 @@ def process(upd: dict):
             f"is_topic={msg.get('is_topic_message')} "
             f"reply_thread={(msg.get('reply_to_message') or {}).get('message_thread_id')}")
 
+    if OWNER_IDS and uid not in OWNER_IDS:
+        try:
+            tg_api("sendMessage", chat_id=cid, text="🚫 Unauthorized", parse_mode="")
+        except Exception:
+            pass
+        log(f"BLOCKED uid={uid}")
+        return
+
     # Strip @botname from text in groups
     if is_group and "@" in text:
-        text = re.sub(r'@\w+\s*', '', text).strip()
+        if re.match(r"^/(diff|handoff)(?:@\w+)?(?:\s|$)", text, re.I):
+            # Strip @BotName from the command only; arguments may contain @.
+            text = re.sub(r"^(/\w+)@\w+(?=\s|$)", r"\1", text)
+        else:
+            text = re.sub(r'@\w+\s*', '', text).strip()
 
     # Auto-switch window based on forum topic. Resolve SAMA seperti jalur pesan
     # (auto-create + map kalau topic belum dipetakan) — kalau cuma switch saat
@@ -5930,15 +6046,9 @@ def process(upd: dict):
             _store_local = _load_store(cid)
             _store_local.setdefault("topic_map", {})[str(thread_id)] = win_name
             _save_store(cid)
-        win_switch(cid, win_name)
-
-    if OWNER_IDS and uid not in OWNER_IDS:
-        try:
-            tg_api("sendMessage", chat_id=cid, text="🚫 Unauthorized", parse_mode="")
-        except Exception:
-            pass
-        log(f"BLOCKED uid={uid}")
-        return
+        command = (text.split(maxsplit=1) or [""])[0].split("@", 1)[0].lower()
+        local_report = command in ("/handoff", "/diff")
+        win_switch(cid, win_name, prewarm=not local_report)
 
     # Form wizard: user tadi tap "✍️ Ketik jawaban" → pesan teks ini masuk
     # sebagai jawaban pertanyaan aktif form, BUKAN dikirim ke Claude.
@@ -6197,7 +6307,7 @@ def process(upd: dict):
                    parse_mode="MarkdownV2", reply_markup=EFFORT_KB)
             return
         if r:
-            send_msg(cid, r, mid)
+            send_msg(cid, r, mid, thread_id=thread_id)
             # Always (re)show reply keyboard on /start
             if text.startswith("/start"):
                 tg_api("sendMessage", chat_id=cid, text="⌨️ Tombol cepat aktif di bawah 👇",
@@ -6990,6 +7100,8 @@ def main():
             {"command": "reset", "description": "🔄 New session"},
             {"command": "exit", "description": "👋 Exit current session"},
             {"command": "cd", "description": "📂 Change workdir"},
+            {"command": "handoff", "description": "Ringkasan lokal untuk melanjutkan proyek"},
+            {"command": "diff", "description": "Status Git atau patch file"},
             {"command": "pwd", "description": "📂 Show workdir"},
             {"command": "restart", "description": "♻️ Restart bot"},
             {"command": "update", "description": "⬇️ Update bot dari GitHub + restart"},

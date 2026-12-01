@@ -223,6 +223,8 @@ CCTG_TOKEN='123:abc' CCTG_OWNER='111' ASSUME_YES=1 SKIP_SYSTEMD=1 \
 | `/queue` · `/background` | Queue / parallel windows · Antri / paralel |
 | `/cd <path>` · `/pwd` | Change / show workdir · Ganti / lihat workdir |
 | `/cron add HH:MM <prompt>` | Schedule daily task · Jadwalkan tugas harian |
+| `/handoff` | Local handoff for another agent · Folder, sesi, prompt, antrean, status Git, dan cuplikan percakapan |
+| `/diff [path]` | Review local Git changes · Lihat branch dan file berubah, atau patch staged/unstaged untuk path relatif root repo |
 | `/usage` | Token & cost usage · Pemakaian token & biaya |
 | `/restart` | Restart bot |
 
