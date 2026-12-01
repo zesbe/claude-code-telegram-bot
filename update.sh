@@ -35,7 +35,7 @@ main() {
     # PENGAMAN (2026-08-05): commit lokal yang BELUM di-push HILANG kalau
     # di-reset --hard (kejadian nyata: /update menghapus 11 commit fitur).
     # Ada commit lokal / perubahan file tracked belum di-commit → STOP.
-    # (File untracked tak dihitung: reset --hard tidak menyentuhnya.)
+    # Merge default juga menolak bentrokan file lokal yang belum dilacak.
     AHEAD=$(git rev-list --count "origin/$BRANCH..HEAD" 2>/dev/null || echo 0)
     DIRTY=$(git status --porcelain --untracked-files=no 2>/dev/null | head -20)
     if [ "${AHEAD:-0}" -gt 0 ] || [ -n "$DIRTY" ]; then
@@ -62,7 +62,12 @@ main() {
     # Titik balik sebelum reset (selain reflog) — pulihkan: git reset --hard <tag>
     git tag -f "pre-update-$(date +%Y%m%d-%H%M%S)" HEAD >/dev/null 2>&1 || true
     say "Update $OLD → $NEW (reset file kode ke versi GitHub)…"
-    git reset --hard --quiet "origin/$BRANCH" || die "git reset gagal."
+    if [ "${FORCE_UPDATE:-0}" = "1" ]; then
+        git reset --hard --quiet "origin/$BRANCH" || die "git reset gagal."
+    else
+        [ "$(git branch --show-current)" = "$BRANCH" ] || die "Checkout bukan $BRANCH."
+        git merge --quiet --ff-only --no-overwrite-ignore "origin/$BRANCH" || die "Update gagal."
+    fi
 
     # Sinkron dependency (requirements bisa berubah bersama kode)
     if [ -x ".venv/bin/python" ] && [ -f requirements.txt ]; then

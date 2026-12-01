@@ -206,8 +206,12 @@ mkdir -p "$(dirname "$INSTALL_DIR")"
 if [ -d "$INSTALL_DIR/.git" ]; then
     say "Update repo yang sudah ada"
     git -C "$INSTALL_DIR" fetch --quiet origin "$BRANCH" || die "git fetch gagal"
-    git -C "$INSTALL_DIR" checkout --quiet "$BRANCH" 2>/dev/null || true
-    git -C "$INSTALL_DIR" reset --hard --quiet "origin/$BRANCH"
+    [ "$(git -C "$INSTALL_DIR" branch --show-current)" = "$BRANCH" ] \
+        || die "Checkout sekarang bukan $BRANCH. Pindah branch dahulu."
+    git -C "$INSTALL_DIR" merge-base --is-ancestor HEAD "origin/$BRANCH" \
+        || die "Ada commit lokal. Amankan perubahan sebelum update."
+    git -C "$INSTALL_DIR" merge --ff-only --no-overwrite-ignore "origin/$BRANCH" \
+        || die "Update gagal. Periksa perubahan lokal di $INSTALL_DIR."
     ok "Repo di-update ke origin/$BRANCH"
 elif [ -d "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]; then
     die "$INSTALL_DIR sudah ada tapi bukan git repo. Pindahkan/hapus dulu."
@@ -303,19 +307,19 @@ if [ "$RECONFIG" = "1" ]; then
     WDIR="${CCTG_WORKDIR:-$(ask "Working directory default Claude Code" "$HOME")}"
 
     # ── tulis config ──
-    cat > config.json <<EOF
-{
-  "telegram_token": "$TOKEN",
-  "owner_ids": [$OWNER],
-  "default_provider": "claude",
-  "model_slot": "$MODEL",
-  "default_workdir": "$WDIR",
-  "claude_timeout": 1800,
-  "max_concurrent": 3,
-  "auto_compact_ratio": 0
-}
-EOF
-    chmod 600 config.json
+    BOT_TOKEN="$TOKEN" BOT_OWNER="$OWNER" BOT_MODEL="$MODEL" BOT_WORKDIR="$WDIR" python3 - <<'PYCONFIG'
+import json
+import os
+import tempfile
+
+config = json.load(open("config.example.json", encoding="utf-8"))
+config.update(telegram_token=os.environ["BOT_TOKEN"], owner_ids=[int(os.environ["BOT_OWNER"])],
+              model_slot=os.environ["BOT_MODEL"], default_workdir=os.environ["BOT_WORKDIR"])
+with tempfile.NamedTemporaryFile("w", dir=".", delete=False, encoding="utf-8") as file:
+    json.dump(config, file, ensure_ascii=False, indent=2)
+    file.write("\n")
+os.replace(file.name, "config.json")
+PYCONFIG
     ok "config.json tersimpan (mode 600, token tidak ikut ke git)"
 else
     ok "Pakai config.json yang ada"

@@ -173,7 +173,7 @@ CCTG_TOKEN='123:abc' CCTG_OWNER='111' ASSUME_YES=1 SKIP_SYSTEMD=1 \
 | Field | Req | Default | 🇬🇧 / 🇮🇩 |
 |---|:---:|---|---|
 | `telegram_token` | ✅ | — | Bot token from BotFather · Token bot dari BotFather |
-| `owner_ids` | ✅ | — | Telegram user IDs allowed to use the bot · ID yang boleh pakai bot |
+| `owner_ids` | ✅ | — | At least one allowed Telegram user ID · Isi minimal satu ID agar bot dapat dijalankan |
 | `default_provider` | | `claude` | Default provider · Provider default |
 | `model_slot` | | `opus` | `opus` / `sonnet` / `haiku` |
 | `default_workdir` | | `$HOME` | Claude Code working dir · Folder kerja |

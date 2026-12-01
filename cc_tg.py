@@ -8,6 +8,8 @@ This bot just relays Telegram messages to the native `claude` binary
 Usage: python3 cc_tg.py
 """
 import json, os, sys, time, subprocess, re, uuid, sqlite3, traceback, threading, unicodedata, queue
+from collections import deque
+import tempfile
 from pathlib import Path
 from datetime import datetime, timedelta
 import httpx
@@ -239,7 +241,15 @@ def _read_providers_file() -> dict:
         return {}
 
 def _write_providers_file(provs: dict):
-    PROVIDERS_FILE.write_text(json.dumps({"providers": provs}, ensure_ascii=False, indent=2))
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=PROVIDERS_FILE.parent,
+                                     delete=False) as fh:
+        tmp = Path(fh.name)
+        try:
+            json.dump({"providers": provs}, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.replace(tmp, PROVIDERS_FILE)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 def _load_providers() -> dict:
     """Returns {name: {base_url, token, opus, sonnet, haiku}}.
@@ -559,7 +569,6 @@ def tg_api(method: str, **kw) -> dict:
     chat_id = kw.get("chat_id")
     persistent = method == "sendMessage"
     attempts = 8 if persistent else 4
-    max_wait = 120.0 if persistent else 45.0
     for attempt in range(attempts):
         if not _tg_gate_wait(chat_id, abort):
             return {}
@@ -571,9 +580,9 @@ def tg_api(method: str, **kw) -> dict:
                 wait = float(r.json().get("parameters", {}).get("retry_after", 1))
             except Exception:
                 wait = 1.0
-            wait = min(wait, max_wait) + 0.1
+            wait = max(0.0, wait) + 0.1
             _tg_gate_penalize(chat_id, wait)   # semua thread chat ini ikut nunggu
-            time.sleep(wait)
+            # The shared gate waits before the next attempt and honors _abort.
             continue
         r.raise_for_status()
         d = r.json()
@@ -583,21 +592,29 @@ def tg_api(method: str, **kw) -> dict:
     log(f"TG {method} gave up after 429 retries")
     return {}
 
-def _download_tg_file(cid: int, file_id: str, file_name: str) -> str:
+def _download_tg_file(workdir: str, file_id: str, file_name: str) -> str:
     """Download a Telegram file into the active window's workdir/uploads. Returns path or ''."""
     try:
         info = tg_api("getFile", file_id=file_id)
         fp = info.get("result", {}).get("file_path")
         if not fp:
             return ""
-        wd = load_sess(cid).get("workdir", WORKDIR)
-        updir = Path(wd) / "uploads"
+        updir = Path(workdir) / "uploads"
         updir.mkdir(parents=True, exist_ok=True)
-        dest = updir / file_name
         url = f"https://api.telegram.org/file/bot{TG_TOKEN}/{fp}"
         r = tg_http.get(url)
         r.raise_for_status()
-        dest.write_bytes(r.content)
+        # Keep repeated album filenames separate and preserve the file extension.
+        name = Path(file_name or "attachment").name
+        suffix = "-" + os.fsencode(name)[:220].decode("utf-8", "ignore")
+        with tempfile.NamedTemporaryFile(dir=updir, prefix="tg-", suffix=suffix,
+                                         delete=False) as fh:
+            dest = Path(fh.name)
+            try:
+                fh.write(r.content)
+            except OSError:
+                dest.unlink(missing_ok=True)
+                raise
         log(f"downloaded {file_name} ({len(r.content)}b) → {dest}")
         return str(dest)
     except Exception as e:
@@ -919,36 +936,47 @@ def _to_md(text: str) -> str:
         # Fallback: escape semua sebagai plain MarkdownV2
         return _esc_mdv2(text)
 
+def _tg_length(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _text_pieces(text: str, limit: int):
+    offset = 0
+    while offset < len(text):
+        candidate = text[offset:offset + limit]
+        if _tg_length(candidate) > limit:
+            candidate = candidate.encode("utf-16-le")[:limit * 2].decode("utf-16-le", "ignore")
+        end = offset + len(candidate)
+        if end < len(text):
+            newline = candidate.rfind("\n")
+            if newline > 0:
+                yield candidate[:newline]
+                offset += newline + 1
+                continue
+        yield candidate
+        offset = end
+
+
 def _split_chunks(text: str, limit: int = 4000) -> list:
-    """Split into <=limit chunks at paragraph/line breaks, never inside ``` blocks."""
-    if len(text) <= limit:
+    """Each fenced continuation is independently renderable and keeps indentation."""
+    if _tg_length(text) <= limit:
         return [text]
-    chunks, buf = [], ""
-    for para in text.split("\n\n"):
-        candidate = (buf + "\n\n" + para) if buf else para
-        if len(candidate) > limit and buf:
-            chunks.append(buf)
-            buf = para
+    chunks = []
+    offset = 0
+    for m in re.finditer(r"^(```[^\n`]*\n)(.*?)^```[ \t]*(?=\n|$)", text, re.M | re.S):
+        chunks.extend(_text_pieces(text[offset:m.start()], limit))
+        header, body = m.groups()
+        budget = limit - _tg_length(header) - 4
+        if budget < 2:
+            chunks.extend(_text_pieces(m.group(), limit))
+        elif _tg_length(m.group()) <= limit:
+            chunks.append(m.group())
         else:
-            buf = candidate
-        # Pecah buf yg kepanjangan (termasuk satu paragraf raksasa tanpa \n\n).
-        while len(buf) > limit:
-            idx = buf.rfind("\n", 0, limit)
-            if idx <= 0:
-                idx = buf.rfind(" ", 0, limit)   # gak ada newline → potong di spasi
-            if idx <= 0:
-                idx = limit                      # gak ada spasi → potong keras
-            chunks.append(buf[:idx])
-            buf = buf[idx:].lstrip("\n ")
-    if buf.strip():
-        chunks.append(buf)
-    # Repair ``` fences split across chunks
-    fixed = []
-    for c in chunks:
-        if c.count("```") % 2 == 1:
-            c = c + "\n```"
-        fixed.append(c)
-    return fixed
+            chunks.extend(header + part + "\n```" for part in
+                          _text_pieces(body.removesuffix("\n"), budget))
+        offset = m.end()
+    chunks.extend(_text_pieces(text[offset:], limit))
+    return chunks
 
 def _smart_chunks(text: str, hard_limit: int = 3500,
                   target: int = 450, min_total: int = 450,
@@ -1002,7 +1030,7 @@ def _smart_chunks(text: str, hard_limit: int = 3500,
     # Jaga tiap chunk < hard_limit (kalau ada paragraf/code raksasa).
     safe = []
     for c in chunks:
-        if len(c) <= hard_limit:
+        if _tg_length(c) <= hard_limit:
             safe.append(c)
         else:
             safe.extend(_split_chunks(c, hard_limit))
@@ -1017,7 +1045,7 @@ def _smart_chunks(text: str, hard_limit: int = 3500,
         for i in range(len(safe) - 1):
             if _is_code(safe[i]) or _is_code(safe[i + 1]):
                 continue
-            tot = len(safe[i]) + len(safe[i + 1])
+            tot = _tg_length(safe[i]) + 2 + _tg_length(safe[i + 1])
             if tot <= hard_limit and (best is None or tot < best):
                 best, bi = tot, i
         if bi < 0:
@@ -1040,13 +1068,14 @@ def _kb_mark(chat_id: int):
     _kb_at[chat_id] = time.time()
     _cap_pending(_kb_at, 200)
 
-def _send_raw(chat_id: int, md: str, reply_to: int = 0, thread_id: int = 0) -> dict:
+def _send_raw(chat_id: int, md: str, reply_to: int = 0, thread_id: int = 0,
+              reply_markup=None) -> dict:
     """Send MarkdownV2 text, chunked. Falls back to plain on parse error.
     Cek `d.get("ok")` eksplisit — tg_api BISA nyerah stlh retry 429 exhaust &
     balikin {} TANPA raise exception, jadi cuma andalin try/except gak cukup
     (kelihatan "sukses" padahal diam2 gagal). Kalau tetap gagal, SATU retry
     lagi setelah jeda + logging — jawaban tak boleh hilang diam-diam."""
-    parts = _split_chunks(md, 4000)
+    parts = [p for p in _split_chunks(md, 4000) if p.strip()]
     res = {}
     for i, part in enumerate(parts):
         if not part.strip():
@@ -1057,7 +1086,9 @@ def _send_raw(chat_id: int, md: str, reply_to: int = 0, thread_id: int = 0) -> d
         if reply_to and i == 0:
             kw["reply_to_message_id"] = reply_to
         # Numpang pasang ulang bar tombol (cuma sekali per TTL, di part pertama)
-        if i == 0 and chat_id > 0 and _kb_due(chat_id):
+        if reply_markup and i == len(parts) - 1:
+            kw["reply_markup"] = reply_markup
+        elif i == 0 and chat_id > 0 and _kb_due(chat_id):
             kw["reply_markup"] = REPLY_KB
             _kb_mark(chat_id)
         plain_kw = dict(kw)
@@ -1079,7 +1110,8 @@ def _send_raw(chat_id: int, md: str, reply_to: int = 0, thread_id: int = 0) -> d
             time.sleep(2.5)
             res, ok = _try(plain_kw)          # retry terakhir, plain (paling aman)
             if not ok:
-                log(f"_send_raw: retry terakhir JUGA gagal — pesan HILANG (chat_id={chat_id})")
+                log(f"_send_raw: part {i+1}/{len(parts)} gagal (chat_id={chat_id})")
+                return {}
     return res
 
 def send_msg(chat_id: int, text: str, reply_to: int = 0, thread_id: int = 0) -> dict:
@@ -1323,24 +1355,18 @@ def send_with_pick(chat_id: int, text: str, reply_to: int = 0, thread_id: int = 
     clean_f, form_qs = _parse_form(text)
     if form_qs:
         tok = uuid.uuid4().hex[:8]
+        intro = (clean_f or "").strip()
+        if _tg_length(intro) > 1500:
+            if not send_msg(chat_id, intro, reply_to, thread_id).get("ok"):
+                return False
+            intro = ""
         st = {"qs": form_qs, "sel": [set() for _ in form_qs],
               "typed": [None] * len(form_qs), "idx": 0,
-              "intro": (clean_f or "").strip()[:1500]}
+              "intro": intro}
         _pending_form[(chat_id, tok)] = st
         _cap_pending(_pending_form)
-        kw = {"chat_id": chat_id, "text": _to_md(_form_text(st)),
-              "parse_mode": "MarkdownV2", "reply_markup": _form_kb(tok, st)}
-        if thread_id:
-            kw["message_thread_id"] = thread_id
-        if reply_to:
-            kw["reply_to_message_id"] = reply_to
-        try:
-            tg_api("sendMessage", **kw)
-        except Exception:
-            kw["text"] = re.sub(r'\\([_*\[\]()~`>#+\-=|{}.!\\])', r'\1', kw["text"])[:4096]
-            kw.pop("parse_mode", None)
-            tg_api("sendMessage", **kw)
-        return True
+        return bool(_send_raw(chat_id, _to_md(_form_text(st)), reply_to,
+                              thread_id, _form_kb(tok, st)).get("ok"))
 
     # Check MULTIPICK first (multi-select with toggle + confirm button)
     clean_mp, mp_options = _parse_multipick(text)
@@ -1357,19 +1383,7 @@ def send_with_pick(chat_id: int, text: str, reply_to: int = 0, thread_id: int = 
         body = clean_mp or "Pilih (bisa lebih dari satu):"
         if any(o.get("desc") for o in mp_options):   # tampilkan deskripsi opsi
             body += "\n\n" + _opts_body(mp_options)
-        kw = {"chat_id": chat_id, "text": _to_md(body), "parse_mode": "MarkdownV2",
-              "reply_markup": kb}
-        if thread_id:
-            kw["message_thread_id"] = thread_id
-        if reply_to:
-            kw["reply_to_message_id"] = reply_to
-        try:
-            tg_api("sendMessage", **kw)
-        except Exception:
-            kw["text"] = re.sub(r'\\([_*\[\]()~`>#+\-=|{}.!\\])', r'\1', kw["text"])[:4096]
-            kw.pop("parse_mode", None)
-            tg_api("sendMessage", **kw)
-        return True
+        return bool(_send_raw(chat_id, _to_md(body), reply_to, thread_id, kb).get("ok"))
 
     # Single-select PICK
     clean, options = _parse_pick(text)
@@ -1384,19 +1398,8 @@ def send_with_pick(chat_id: int, text: str, reply_to: int = 0, thread_id: int = 
     body = clean or "Pilih salah satu:"
     if any(o.get("desc") for o in options):       # tampilkan deskripsi opsi
         body += "\n\n" + _opts_body(options)
-    kw = {"chat_id": chat_id, "text": _to_md(body), "parse_mode": "MarkdownV2",
-          "reply_markup": kb}
-    if thread_id:
-        kw["message_thread_id"] = thread_id
-    if reply_to:
-        kw["reply_to_message_id"] = reply_to
-    try:
-        tg_api("sendMessage", **kw)
-    except Exception:
-        kw["text"] = re.sub(r'\\([_*\[\]()~`>#+\-=|{}.!\\])', r'\1', kw["text"])[:4096]
-        kw.pop("parse_mode", None)
-        tg_api("sendMessage", **kw)
-    return True
+    return bool(_send_raw(chat_id, _to_md(body), reply_to, thread_id, kb).get("ok"))
+
 
 def edit_msg(chat_id: int, mid: int, text: str) -> dict:
     md = _to_md(text)
@@ -1575,8 +1578,7 @@ def new_session(cid: int):
         "model": old.get("model", MODEL_SLOT),
     }
     _save_store(cid)
-    if prewarm:
-        _prewarm_async(cid)
+    _prewarm_async(cid)
 
 # ── Context window per SLOT model ─────────────────────────────────────────────
 # Dipakai cuma buat NAMPILIN footer "ctx Nk/limitk" (info). Compaction sendiri
@@ -2578,7 +2580,6 @@ class _WarmProc:
         if ls is None:
             return             # event pra-turn / tanpa konten → tak ada yang dikirim
         holder = a["holder"]
-        cid, thread = self.chat_id, a.get("thread", 0)
         provider = self.provider
 
         def _fin():
@@ -2602,9 +2603,7 @@ class _WarmProc:
                 if not result:
                     ls.abort()
                     return
-                if not ls.finalize(result, usage):
-                    if not send_with_pick(cid, result, thread_id=thread):
-                        send_msg(cid, result, thread_id=thread)
+                ls.finalize(result, usage)
             except Exception as e:
                 log(f"turn otomatis gagal dikirim: {e}")
         # Thread terpisah: kirim ke Telegram bisa lambat (rate limit) — reader
@@ -2932,7 +2931,7 @@ def run_claude(prompt: str, chat_id: int, workdir: str, session_id: str,
             import threading as _t
             # stderr drained in background (avoids ~64KB pipe-buffer deadlock)
             _err_buf = []
-            def _drain_err():
+            def _drain_err(proc=proc, _err_buf=_err_buf):
                 try:
                     for chunk in iter(lambda: proc.stderr.read(65536), b""):
                         _err_buf.append(chunk)
@@ -2944,7 +2943,7 @@ def run_claude(prompt: str, chat_id: int, workdir: str, session_id: str,
             # Runs in a thread so the main loop can enforce cancel/timeout.
             holder = {"result": "", "usage": {}}
             _done = _t.Event()
-            def _reader():
+            def _reader(proc=proc, holder=holder, _done=_done):
                 def _emit(e):
                     """Forward raw/synthetic event to on_event; swallow errors."""
                     if on_event:
@@ -3019,8 +3018,7 @@ def run_claude(prompt: str, chat_id: int, workdir: str, session_id: str,
             if ("529" in low or "overloaded" in low
                     or "service may be temporarily" in low):
                 return ("⚠️ Provider lagi overload sesaat (HTTP 529 — sisi server "
-                        "provider, bukan bot/config kamu). Endpoint-nya sehat "
-                        "(barusan dites). Ketik /retry untuk ulang, atau ganti "
+                        "provider). Ketik /retry untuk ulang, atau ganti "
                         "model/provider sebentar."), {}
             return f"⚠️ {err_text[:400]}", {}
         return "(kosong — Claude Code tidak mengembalikan output)", {}
@@ -3335,7 +3333,7 @@ def handle_callback(cb: dict):
     cb_id = cb["id"]
     mid = cb["message"]["message_id"]
 
-    if OWNER_IDS and uid not in OWNER_IDS:
+    if uid not in OWNER_IDS:
         try:
             tg_api("answerCallbackQuery", callback_query_id=cb_id, text="🚫 Unauthorized")
         except Exception:
@@ -3853,11 +3851,7 @@ def handle_callback(cb: dict):
     elif data == "cron_panel":
         edit_md(cid, mid, _cron_panel_text(cid), reply_markup=_cron_panel_kb(cid))
     elif data == "cron_add":
-        st = {"step": "type", "data": {}}
-        if _cb_thread:
-            st["thread_id"] = _cb_thread
-        _pending_cron[cid] = st
-        _cron_start_wizard(cid, mid)
+        _cron_start_wizard(cid, mid, _cb_thread)
     elif data == "cron_cancel":
         _pending_cron.pop(cid, None)
         edit_md(cid, mid, _cron_panel_text(cid), reply_markup=_cron_panel_kb(cid))
@@ -4627,7 +4621,6 @@ def _clean_kb(kb: dict) -> dict:
 
 def _git_preview(workdir: str, *args: str, limit: int = 3600) -> tuple[int, str]:
     """Read bounded output even when a file has a very large patch."""
-    import tempfile
     try:
         with tempfile.TemporaryFile() as output:
             result = subprocess.run(
@@ -5135,7 +5128,7 @@ def cmd(cid: int, text: str, msg: dict = None) -> str | None:
         # Alias ke /cost (Hermes: token usage)
         return cmd(cid, "/cost", msg)
     if c == "/whoami":
-        is_owner = (not OWNER_IDS) or ((msg or {}).get("from", {}).get("id") in OWNER_IDS)
+        is_owner = (msg or {}).get("from", {}).get("id") in OWNER_IDS
         role = "👑 admin (owner)" if is_owner else "👤 user"
         return f"🪪 *Akses kamu:* {role}\nUID: `{(msg or {}).get('from',{}).get('id','?')}`"
     if c in ("/version", "/v"):
@@ -5420,6 +5413,7 @@ class LiveStream:
         self._seg_ver = 0             # versi segmen (gugurkan edit basi pas seal)
         self._seg_shown = None        # teks preview terakhir yg beneran tampil
         self._seg_last = 0.0          # ts edit segmen terakhir
+        self._pending_seals = deque()
         self._last_seal = None        # teks segel terakhir (dedup vs result)
         # Mode Hermes: TANPA bubble spinner sama sekali (permintaan user) —
         # chat murni isi pesan Claude; liveness dari "typing…" + narasi/kartu
@@ -5625,44 +5619,42 @@ class LiveStream:
             if (d or {}).get("ok"):
                 self._seg_shown = show
 
-    def _seal_rich(self, sid, txt):
-        """Segel segmen: pesan preview di-upgrade jadi MarkdownV2 rapi tanpa
-        kursor (persis finalize=True Hermes). Kepanjangan → chunk pertama
-        nge-edit preview, sisanya pesan lanjutan."""
-        chunks = _smart_chunks(txt, hard_limit=self._SPLIT) or [txt]
-        first, ok = chunks[0], False
-        if sid:
-            try:
-                md = _to_md(first)
-            except Exception:
-                md = None
-            if md is not None and len(md) <= self._TG_LIMIT:
-                try:
-                    d = tg_api("editMessageText", chat_id=self.cid, message_id=sid,
-                               text=md, parse_mode="MarkdownV2")
-                    ok = bool(d.get("ok"))
-                except Exception:
-                    ok = False
-            if not ok:
-                try:
-                    d = tg_api("editMessageText", chat_id=self.cid, message_id=sid,
-                               text=first[:self._TG_LIMIT], parse_mode="")
-                    ok = bool(d.get("ok"))
-                except Exception:
-                    ok = False
-        if not ok:
-            if sid:
-                # Edit gagal total → preview (plain + kursor) jangan jadi
-                # bangkai dobel di chat: hapus dulu, baru kirim versi rich.
-                log(f"hermes: seal edit gagal (mid={sid}) — preview dihapus, kirim fresh")
-                try:
-                    tg_api("deleteMessage", chat_id=self.cid, message_id=sid)
-                except Exception:
-                    pass
-            # Segmen pendek yg belum sempat punya preview (atau edit gagal)
-            _send_raw(self.cid, _to_md(first), self.reply_mid, self.thread_id)
-        for ch in chunks[1:]:
-            _send_raw(self.cid, _to_md(ch), 0, self.thread_id)
+    def _queue_seal(self, sid, txt):
+        # Track the actual wire packets, including extra splits from Markdown escaping.
+        chunks = _smart_chunks(_boxify_tables(txt), hard_limit=self._SPLIT)
+        packets = deque(part for chunk in chunks for part in _split_chunks(_to_md(chunk))
+                        if part.strip())
+        self._pending_seals.append((txt, sid, self.reply_mid, packets))
+        return self._deliver_seals()
+
+    def _deliver_seals(self):
+        while self._pending_seals:
+            text, preview, reply_to, packets = self._pending_seals[0]
+            while packets:
+                part = packets[0]
+                ok = False
+                if preview:
+                    try:
+                        res = tg_api("editMessageText", chat_id=self.cid, message_id=preview,
+                                     text=part, parse_mode="MarkdownV2")
+                        ok = bool(res.get("ok"))
+                    except Exception:
+                        pass
+                if not ok:
+                    ok = bool(_send_raw(self.cid, part, reply_to, self.thread_id).get("ok"))
+                    if not ok:
+                        return False
+                    if preview:
+                        try:
+                            tg_api("deleteMessage", chat_id=self.cid, message_id=preview)
+                        except Exception:
+                            pass
+                packets.popleft()
+                preview, reply_to = None, 0
+                self._pending_seals[0] = (text, None, 0, packets)
+            self._last_seal = text
+            self._pending_seals.popleft()
+        return True
 
     def _enqueue(self, kind, payload):
         if payload is not None:
@@ -5676,9 +5668,6 @@ class LiveStream:
         # bubble baru di bawahnya. Header '💻 terminal' di-dedup.
         tb_id, tb_lines, last_bash = None, [], False
 
-        def _tb_text():
-            return "\n".join(tb_lines)[:3900]
-
         while True:
             item = self._outq.get()
             if item is None:
@@ -5689,7 +5678,6 @@ class LiveStream:
                 if kind == "tool":
                     tkind, ttxt = payload
                     if not ttxt:
-                        self._outq.task_done()
                         continue
                     if tkind == "bash":
                         blk = ("" if last_bash else "💻 terminal\n") + f"```\n{ttxt}\n```"
@@ -5697,21 +5685,20 @@ class LiveStream:
                     else:
                         blk = ttxt
                         last_bash = False
-                    if tb_id is None or len(_tb_text()) + len(blk) > 3800:
-                        tb_lines, tb_id = [blk], None
-                        kw = {"chat_id": self.cid, "text": _to_md(_tb_text()),
-                              "parse_mode": "MarkdownV2"}
-                        if self.thread_id:
-                            kw["message_thread_id"] = self.thread_id
-                        d = tg_api("sendMessage", **kw)
-                        tb_id = (d or {}).get("result", {}).get("message_id")
-                    else:
-                        tb_lines.append(blk)
-                        d = tg_api("editMessageText", chat_id=self.cid,
-                                   message_id=tb_id, text=_to_md(_tb_text()),
-                                   parse_mode="MarkdownV2")
-                        if not (d or {}).get("ok"):
-                            tb_id = None   # edit mati → batch berikut pesan baru
+                    combined = "\n".join([*tb_lines, blk])
+                    if tb_id and _tg_length(_to_md(combined)) <= 3800:
+                        try:
+                            edited = tg_api("editMessageText", chat_id=self.cid,
+                                            message_id=tb_id, text=_to_md(combined),
+                                            parse_mode="MarkdownV2")
+                        except Exception:
+                            edited = {}
+                        if edited.get("ok"):
+                            tb_lines.append(blk)
+                            continue
+                    tb_lines = [blk]
+                    sent = _send_raw(self.cid, _to_md(blk), 0, self.thread_id)
+                    tb_id = sent.get("result", {}).get("message_id")
                 elif kind == "seal":
                     tb_id, tb_lines, last_bash = None, [], False   # tutup batch tool
                     sid, txt = payload
@@ -5724,14 +5711,14 @@ class LiveStream:
                             except Exception:
                                 pass
                     else:
-                        self._seal_rich(sid, txt)
-                    self._last_seal = txt
+                        self._queue_seal(sid, txt)
                 elif kind == "msg":
                     tb_id, tb_lines, last_bash = None, [], False
                     _send_raw(self.cid, _to_md(payload), 0, self.thread_id)
-            except Exception:
-                pass
-            self._outq.task_done()
+            except Exception as exc:
+                log(f"stream delivery ({kind}) failed: {exc}")
+            finally:
+                self._outq.task_done()
 
     # ---- flusher thread (adaptive throttle) ----
     def start(self):
@@ -5854,9 +5841,7 @@ class LiveStream:
         if self._sender and not self._drained:
             self._drained = True
             self._outq.put(None)
-            deadline = time.time() + 120
-            while self._outq.unfinished_tasks and time.time() < deadline:
-                time.sleep(0.2)
+            self._outq.join()
 
     # ---- finalize: bubble → jawaban (markdown, multi-msg, PICK passthrough) ----
     def _footer(self, usage):
@@ -5907,33 +5892,15 @@ class LiveStream:
     def finalize(self, result, usage, reply_to=0):
         self.stop()
         footer = self._footer(usage)
-        # PICK/MULTIPICK → caller render tombol; bubble dikecilkan jadi footer.
-        # Kalau edit footer gagal (rate-limit berat), fallback pesan baru — biar
-        # gak nyangkut jadi teks streaming lama selamanya (kosmetik tapi bingungin).
-        if _has_choice_block(result or ""):
-            if self.st_id and not self._edit_md(footer):
-                _send_raw(self.cid, _to_md(footer), 0, self.thread_id)
-            return False
+        if not self._deliver_seals():
+            raise RuntimeError("Telegram belum mengonfirmasi seluruh jawaban.")
+        self.reply_mid = reply_to or self.reply_mid
         body = (result or "").strip() or "_(kosong)_"
-        # Hermes v2: jawaban final = turn text terakhir yg SUDAH disegel rich
-        # oleh sender (live-typed → seal). stop() di atas sudah menguras
-        # antrian, jadi _last_seal final. Kalau sama → jangan kirim ulang.
-        already = (self.hermes and self._last_seal
-                   and " ".join(body.split()) == " ".join(self._last_seal.split()))
-        try:
-            # Tabel (pipe/box) → fence monospace SEBELUM chunking, biar jadi
-            # pesan sendiri: kolom sejajar + tap-to-copy tabel utuh.
-            body = _boxify_tables(body)
-        except Exception:
-            pass
-        chunks = [] if already else _smart_chunks(body, hard_limit=self._SPLIT)
-        # Desain anti-terpotong: bubble TIDAK pernah di-edit jadi jawaban.
-        # Bubble menyusut jadi kartu status (edit kecil — kalaupun gagal cuma
-        # kosmetik), jawaban SELALU pesan baru: sendMessage jauh lebih andal
-        # daripada edit besar in-place yg rawan 429 pas task lama/berat.
-        # Jawaban panjang → kartu status bawa tombol "✂️ Pecah buat copy":
-        # di-tap → jawaban dikirim ulang per paragraf kecil, jadi long-press →
-        # Copy dapet persis bagian yg diincar (gak perlu copy semuanya).
+        choice_sent = (_has_choice_block(body) and
+                       send_with_pick(self.cid, body, reply_to, self.thread_id))
+        if not choice_sent and (not self.hermes or body != self._last_seal):
+            if not self._queue_seal(None, body):
+                raise RuntimeError("Telegram belum mengonfirmasi seluruh jawaban.")
         footer_kb = None
         if len(body) > 500:
             sp_tok = uuid.uuid4().hex[:8]
@@ -5941,21 +5908,7 @@ class LiveStream:
             _cap_pending(_pending_split, 30)
             footer_kb = {"inline_keyboard": [[
                 {"text": "✂️ Pecah buat copy", "callback_data": f"split:{sp_tok}"}]]}
-        footer_ok = False
-        if self.st_id:
-            footer_ok = self._edit_md(footer, kb=footer_kb)
-            if not footer_ok:
-                log(f"finalize: edit bubble→status gagal (cid={self.cid}, "
-                    f"st_id={self.st_id}) — footer nempel di pesan terakhir")
-        for i, ch in enumerate(chunks):
-            piece = ch
-            if i == len(chunks) - 1 and not footer_ok and self.st_id:
-                piece = piece + "\n\n———\n" + footer
-            # Tempo antar-chunk diurus token-bucket gerbang (burst 3 → sisanya
-            # ~1/detik) — gak perlu sleep manual lagi, kerasa lebih gesit.
-            _send_raw(self.cid, _to_md(piece), reply_to if i == 0 else 0,
-                      self.thread_id)
-        if not self.st_id:
+        if not self.st_id or not self._edit_md(footer, kb=footer_kb):
             # Mode Hermes (tanpa bubble): kartu status ✅ + tombol ✂️ jadi
             # pesan PENUTUP sendiri — penanda selesai + info durasi/context.
             kw = {"chat_id": self.cid, "text": _to_md(footer),
@@ -6018,7 +5971,7 @@ def process(upd: dict):
             f"is_topic={msg.get('is_topic_message')} "
             f"reply_thread={(msg.get('reply_to_message') or {}).get('message_thread_id')}")
 
-    if OWNER_IDS and uid not in OWNER_IDS:
+    if uid not in OWNER_IDS:
         try:
             tg_api("sendMessage", chat_id=cid, text="🚫 Unauthorized", parse_mode="")
         except Exception:
@@ -6093,8 +6046,9 @@ def process(upd: dict):
         if akey:
             _album_note(akey, {"cid": cid, "uid": uid, "mid": mid,
                                "thread_id": thread_id, "chat_type": chat_type})
-        saved = _download_tg_file(cid, file_id, file_name)
-        _ensure_uploads_gitignore(load_sess(cid).get("workdir", WORKDIR))
+        workdir = _command_window(cid, msg)["workdir"]
+        saved = _download_tg_file(workdir, file_id, file_name)
+        _ensure_uploads_gitignore(workdir)
         if akey:
             if not saved:
                 log(f"album item download GAGAL (cid={cid}, {file_name})")
@@ -6386,15 +6340,13 @@ def process(upd: dict):
 
     # ── Live streaming: single growing bubble (Hermes-style) ─────────────────
     started = time.time()
-    ls = LiveStream(cid, thread_id, win_name, win_provider, win_model,
-                    win_verbose, lock_key, started)
-    ls.reply_mid = mid   # narasi Hermes nge-quote prompt user (header konteks)
-    ls.start()
-
-    # Acquire a global slot (RAM guard). If none free, tell the user we're
-    # queued instead of silently hanging, then block until a slot frees.
+    ls = None
     _slot_held = False
     try:
+        ls = LiveStream(cid, thread_id, win_name, win_provider, win_model,
+                        win_verbose, lock_key, started)
+        ls.reply_mid = mid
+        ls.start()
         if not _claude_slots.acquire(blocking=False):
             ls.note(f"⏳ antri slot… (maks {MAX_CONCURRENT} jalan bareng)")
             # Wait for a slot, but honor Stop while waiting
@@ -6419,10 +6371,7 @@ def process(upd: dict):
             save_sess(cid)
 
         # Finalize: single growing bubble → jawaban final (multi-msg + PICK).
-        if not ls.finalize(result, usage, reply_to=mid):
-            # PICK/MULTIPICK → render tombol (bubble sudah jadi footer).
-            if not send_with_pick(cid, result, reply_to=mid, thread_id=thread_id):
-                send_msg(cid, result, mid, thread_id=thread_id)
+        ls.finalize(result, usage, reply_to=mid)
         save_sess(cid)
 
         # Notify if task was long (>2 min) — user may have left
@@ -6434,18 +6383,21 @@ def process(upd: dict):
                    parse_mode="", **({"message_thread_id": thread_id} if thread_id else {}))
     except Exception as e:
         log(f"ERROR: {e}\n{traceback.format_exc()}")
-        ls.abort()
+        if ls:
+            ls.abort()
         send_msg(cid, f"❌ Error: {str(e)[:200]}", thread_id=thread_id)
     finally:
-        ls.stop()
+        if ls:
+            ls.stop()
         if _slot_held:
             _claude_slots.release()
-        _busy.discard(lock_key)
+        cancelled = lock_key in _cancelled
         _cancelled.discard(lock_key)
+        _busy.discard(lock_key)
         # Drain antrian /queue: ambil item pertama, proses sebagai pesan baru
         try:
             queue = win.get("queue") or []
-            if queue and lock_key not in _cancelled:
+            if queue and not cancelled:
                 next_prompt = queue.pop(0)
                 save_sess(cid)
                 send_msg(cid, f"▶️ Lanjut antrian: _{next_prompt[:60]}_",
@@ -6995,8 +6947,8 @@ def _cron_ask_win(cid: int, mid: int):
             "(tugas harus mandiri).",
             reply_markup=_cron_win_kb(cid))
 
-def _cron_start_wizard(cid: int, mid: int):
-    _pending_cron[cid] = {"step": "type", "data": {}}
+def _cron_start_wizard(cid: int, mid: int, thread_id: int = 0):
+    _pending_cron[cid] = {"step": "type", "data": {}, "thread_id": thread_id}
     edit_md(cid, mid,
             "➕ *Tambah Jadwal* (1/4)\n\nPilih *jenis* jadwal:\n\n"
             "🔁 Harian — tiap hari jam tertentu\n"
@@ -7063,6 +7015,8 @@ def _cron_finalize(cid: int):
 
 # ── Main ────────────────────────────────────────────────────────────────────
 def main():
+    if not OWNER_IDS:
+        raise SystemExit("Isi owner_ids di config.json sebelum menjalankan bot.")
     log("CC-TG (Claude Code wrapper) starting…")
     log(f"Providers: {', '.join(sorted(PROVIDERS.keys())) or 'none'}")
     log(f"Default provider: {PROVIDER}")
